@@ -25,6 +25,7 @@ const formatter = new Intl.NumberFormat("vi-VN");
 const format = number => formatter.format(number);
 const DAY = 86_400_000;
 const GOAL = 3;
+const REPAIR_GOAL = 2;
 const intervals = [1, 3, 7, 14, 30];
 const storageKey = "vnr202-on-den-khi-thuoc-v1";
 const views = {
@@ -46,6 +47,7 @@ const states = {
 const main = document.querySelector("#main");
 const nav = document.querySelector("#nav");
 const announce = document.querySelector("#announce");
+const compactQuiz = window.matchMedia("(max-width: 620px), (max-width: 950px) and (hover: none) and (pointer: coarse)");
 const dateFormat = new Intl.DateTimeFormat("vi-VN", { dateStyle: "short", timeStyle: "short" });
 let bankFilter = "all";
 let bankQuery = "";
@@ -79,16 +81,17 @@ function save() {
 
 const currentView = () => Object.hasOwn(views, location.hash.slice(1)) ? location.hash.slice(1) : "home";
 const statFor = id => state.stats[id] || { attempts: 0, streak: 0, needsRepair: false };
+const isMastered = stat => !stat.needsRepair && stat.streak >= GOAL;
 const cardStatus = question => {
   if (question.referenceOnly) return "reference";
   const stat = statFor(question.id);
-  if (stat.streak >= GOAL) return "mastered";
   if (stat.needsRepair) return "wrong";
+  if (isMastered(stat)) return "mastered";
   return stat.attempts ? "learning" : "new";
 };
 const isDue = (question, now) => {
   const stat = statFor(question.id);
-  return stat.streak >= GOAL && stat.dueAt <= now;
+  return isMastered(stat) && stat.dueAt <= now;
 };
 const badge = (type, label = states[type]?.label) => `<span class="status ${type}">${label}</span>`;
 const courseName = "Lịch sử Đảng";
@@ -105,7 +108,7 @@ function counts() {
     totals[cardStatus(question)]++;
     totals.attempts += card.attempts;
     if (isDue(question, now)) totals.due++;
-    else if (card.streak >= GOAL) totals.nextDue = Math.min(totals.nextDue, card.dueAt);
+    else if (isMastered(card)) totals.nextDue = Math.min(totals.nextDue, card.dueAt);
   }
   return totals;
 }
@@ -128,6 +131,7 @@ function render({ focus = null, scroll = false } = {}) {
   const totals = counts();
   renderNavigation(view, totals);
   const session = state.sessions[view];
+  document.body.classList.toggle("quiz-compact", compactQuiz.matches && isQuizSession(session));
   if (view === "home") main.innerHTML = homePage(totals);
   else if (view === "bank") {
     main.innerHTML = bankShell();
@@ -139,6 +143,10 @@ function render({ focus = null, scroll = false } = {}) {
   else main.innerHTML = flashPage(totals);
   if (scroll) window.scrollTo(0, 0);
   if (focus) document.querySelector(focus)?.focus({ preventScroll: true });
+}
+
+function isQuizSession(session) {
+  return Boolean(session && !session.done && session.mode !== "flash");
 }
 
 function navigate(view, focus = "main") {
@@ -248,7 +256,7 @@ function revisionPage(totals) {
   const dueCopy = totals.due ? `${format(totals.due)} câu đến hạn kiểm tra trí nhớ.`
     : Number.isFinite(totals.nextDue) ? `Lần ôn tiếp theo · ${dateFormat.format(totals.nextDue)}.` : "Câu đã thuộc sẽ được lên lịch kiểm tra từ ngày hôm sau.";
   return `<div class="subview compact">
-    ${pageHeading("Ôn câu sai", "Trả lời lại qua nhiều vòng. Sau 3 lần đúng liên tiếp, câu đó sẽ rời danh sách cần sửa sai.")}
+    ${pageHeading("Ôn câu sai", `Trả lời đúng ${REPAIR_GOAL} lần liên tiếp trong chế độ này để bỏ câu đó khỏi danh sách cần sửa sai.`)}
     <section class="panel start-panel">
       <h2 class="inline-icon">${icon("repeat")} ${format(totals.wrong)} câu cần sửa sai</h2>
       <p>${totals.wrong ? "Bắt đầu một lượt ôn tối đa 15 câu sai. Mỗi vòng sẽ đưa các câu còn yếu trở lại." : "Các câu bạn trả lời sai hoặc bấm “Chưa nhớ” sẽ xuất hiện ở đây."}</p>
@@ -378,7 +386,8 @@ function prepare(session) {
 function statusForScreen(question) {
   const type = cardStatus(question);
   const stat = statFor(question.id);
-  if (type === "learning" || type === "wrong") return badge(type, `${stat.streak}/${GOAL} lần đúng liên tiếp`);
+  if (type === "wrong") return badge(type, `${stat.repairStreak ?? 0}/${REPAIR_GOAL} lần đúng khi ôn câu sai`);
+  if (type === "learning") return badge(type, `${stat.streak}/${GOAL} lần đúng liên tiếp`);
   return badge(type);
 }
 
@@ -403,33 +412,66 @@ function sessionPage(session) {
 }
 
 function quizCard(question, session) {
-  const confirmed = Boolean(session.result);
-  const required = question.keys.length;
-  const shownKeys = session.order.map((key, index) => question.keys.includes(key) ? index : -1).filter(index => index >= 0);
-  const correctLabels = shownKeys.map(index => String.fromCharCode(65 + index)).join(", ");
   const result = session.result;
+  const required = question.keys.length;
+  const compact = compactQuiz.matches;
+  const instructions = required === 1 ? "Chọn 1 đáp án."
+    : `Chọn đủ ${required} đáp án.${compact ? " Tự chấm khi chọn đủ." : ""}`;
+  const note = result ? sourceNote(question, !compact && /^\((?:Câu trả lời đúng|Kết quả đúng)/u.test(question.note)) : "";
   return `<section class="panel question-panel" aria-labelledby="prompt">
     <div class="question-meta"><span>Câu #${question.id} · Trang ${question.page} PDF</span>${statusForScreen(question)}</div>
     <h1 class="prompt" id="prompt" tabindex="-1">${escapeHtml(question.text)}</h1>
-    <p class="instructions">${required === 1 ? "Chọn 1 đáp án." : `Chọn đủ ${required} đáp án.`}</p>
-    <div class="options" aria-label="Đáp án">${optionButtons(question, session.order, session.selected, confirmed)}</div>
-    ${confirmed ? `<div id="feedback" tabindex="-1" class="feedback ${result.correct ? "good" : ""}">
-      <strong>${result.correct ? "Chính xác" : result.skipped ? "Ghi vào danh sách ôn" : "Chưa chính xác"}</strong>
-      <p>Đáp án theo PDF · ${correctLabels}</p>
-      <p>${result.correct ? (result.mastered ? "Câu này đã thuộc và có lịch ôn tiếp theo." : "Câu này sẽ xuất hiện lại trong các lượt luyện.") : "Câu này đã được ghi vào phần Ôn câu sai."}</p>
-    </div>${sourceNote(question, /^\((?:Câu trả lời đúng|Kết quả đúng)/u.test(question.note))}` : ""}
-    <div class="controls">
-      ${confirmed
-        ? `<span class="hint keyboard">Enter để tiếp tục</span><div class="spacer"></div><button class="btn primary" data-action="next">${nextLabel(session)}</button>`
-        : `<button class="btn plain" data-action="skip">Chưa nhớ</button><span class="hint keyboard">${shortcutText(session.order.length)} · Enter để nộp</span>
-          <div class="spacer"></div><button class="btn primary" data-action="submit" ${session.selected.length === required ? "" : "disabled"}>Kiểm tra đáp án</button>`}
-    </div>
+    ${!compact || (!result && required > 1) ? `<p class="instructions">${instructions}</p>` : ""}
+    <div class="options" aria-label="Đáp án">${optionButtons(question, session.order, session.selected, Boolean(result))}</div>
+    ${result ? `<div class="quiz-result">
+      ${quizFeedback(question, session)}
+      ${compact ? "" : note}
+      <div class="controls">
+        <span class="hint keyboard">Enter để tiếp tục</span><div class="spacer"></div><button class="btn primary" data-action="next">${nextLabel(session)}</button>
+      </div>
+    </div>${compact ? note : ""}` : `<div class="controls">
+      <button class="btn plain" data-action="skip">Chưa nhớ</button><span class="hint keyboard">${shortcutText(session.order.length)} · Enter để nộp</span>
+      <div class="spacer"></div><button class="btn primary" data-action="submit" ${session.selected.length === required ? "" : "disabled"}>Kiểm tra đáp án</button>
+    </div>`}
   </section>`;
+}
+
+function quizFeedback(question, session) {
+  const result = session.result;
+  const correctLabels = session.order
+    .map((key, index) => question.keys.includes(key) ? String.fromCharCode(65 + index) : "")
+    .filter(Boolean).join(", ");
+  const title = result.correct ? "Chính xác" : result.skipped ? "Ghi vào danh sách ôn" : "Chưa chính xác";
+  const answerLabel = compactQuiz.matches ? "Đáp án" : "Đáp án theo PDF";
+  const descriptionClass = compactQuiz.matches && session.kind !== "wrong" ? ' class="sr-only"' : "";
+  return `<div id="feedback" tabindex="-1" class="feedback ${result.correct ? "good" : ""}">
+    <strong>${title}</strong>
+    <p class="feedback-answer-key">${answerLabel} · ${correctLabels}</p>
+    <p${descriptionClass}>${answerFeedback(question, session)}</p>
+  </div>`;
+}
+
+function answerFeedback(question, session) {
+  if (!session.result.correct) return "Câu này đã được ghi vào phần Ôn câu sai.";
+  if (session.kind === "wrong") {
+    return statFor(question.id).needsRepair
+      ? "Câu này sẽ xuất hiện lại trong vòng ôn tiếp theo."
+      : "Đã bỏ câu này khỏi danh sách Ôn câu sai.";
+  }
+  return session.result.mastered
+    ? "Câu này đã thuộc và có lịch ôn tiếp theo."
+    : "Câu này sẽ xuất hiện lại trong các lượt luyện.";
+}
+
+function nextRoundQuestions(session) {
+  return session.kind === "wrong"
+    ? session.pending.filter(id => statFor(id).needsRepair)
+    : session.pending;
 }
 
 function nextLabel(session) {
   if (session.index + 1 < session.queue.length) return "Câu tiếp theo";
-  return session.pending.length ? "Bắt đầu vòng tiếp" : "Xem kết quả";
+  return nextRoundQuestions(session).length ? "Bắt đầu vòng tiếp" : "Xem kết quả";
 }
 
 function shortcutText(length) {
@@ -522,33 +564,44 @@ function toggleChoice(session, key) {
   if (selected.includes(key)) session.selected = selected.filter(item => item !== key);
   else if (question.keys.length === 1) session.selected = [key];
   else session.selected = [...selected, key];
+  const ready = session.selected.length === question.keys.length;
+  if (compactQuiz.matches && ready) {
+    submitAnswer(session, false);
+    return;
+  }
   save();
   for (const button of main.querySelectorAll('[data-action="option"]')) {
     button.setAttribute("aria-pressed", String(session.selected.includes(button.dataset.key)));
   }
-  main.querySelector('[data-action="submit"]').disabled = session.selected.length !== question.keys.length;
+  main.querySelector('[data-action="submit"]').disabled = !ready;
   if (question.keys.length > 1) announce.textContent = `Đã chọn ${session.selected.length} đáp án. Cần đúng ${question.keys.length} lựa chọn.`;
 }
 
-function score(question, correct, now) {
+function score(question, correct, now, isWrongReview) {
   const card = statFor(question.id);
-  const wasMastered = card.streak >= GOAL;
+  const wasMastered = isMastered(card);
   card.attempts++;
   card.lastAt = now;
   card.streak = correct ? Math.min(card.streak + 1, GOAL) : 0;
   if (!correct) {
     card.needsRepair = true;
+    delete card.repairStreak;
     delete card.dueAt;
     delete card.interval;
+  } else if (isWrongReview && card.needsRepair) {
+    card.repairStreak = (card.repairStreak ?? 0) + 1;
+    card.needsRepair = card.repairStreak < REPAIR_GOAL;
   } else if (card.streak >= GOAL) {
     card.needsRepair = false;
-    if (!wasMastered || now >= card.dueAt) {
-      card.interval = wasMastered ? Math.min(card.interval + 1, intervals.length - 1) : 0;
-      card.dueAt = now + intervals[card.interval] * DAY;
-    }
+  }
+  if (!card.needsRepair) delete card.repairStreak;
+  const mastered = isMastered(card);
+  if (mastered && (!wasMastered || now >= card.dueAt)) {
+    card.interval = wasMastered ? Math.min(card.interval + 1, intervals.length - 1) : 0;
+    card.dueAt = now + intervals[card.interval] * DAY;
   }
   state.stats[question.id] = card;
-  return { mastered: card.streak >= GOAL, newlyMastered: !wasMastered && card.streak >= GOAL };
+  return { mastered, newlyMastered: !wasMastered && mastered, needsRepair: card.needsRepair };
 }
 
 function submitAnswer(session, skipped) {
@@ -557,7 +610,8 @@ function submitAnswer(session, skipped) {
   if (!skipped && session.selected.length !== question.keys.length) return;
   const correct = !skipped && session.selected.every(key => question.keys.includes(key));
   if (skipped) session.selected = [];
-  const result = score(question, correct, Date.now());
+  const isWrongReview = session.kind === "wrong";
+  const result = score(question, correct, Date.now(), isWrongReview);
   session.result = { correct, skipped, mastered: result.mastered };
   session.total++;
   if (correct) session.correct++;
@@ -565,17 +619,20 @@ function submitAnswer(session, skipped) {
     session.crossed.push(question.id);
     session.newMastered++;
   }
-  if (session.mode === "revision" && !result.mastered) session.pending.push(question.id);
+  if (session.mode === "revision" && (isWrongReview ? result.needsRepair : !result.mastered)) {
+    session.pending.push(question.id);
+  }
   save();
   render({ focus: "#feedback" });
-  document.querySelector("#feedback")?.scrollIntoView({ block: "nearest" });
+  if (!compactQuiz.matches) document.querySelector("#feedback")?.scrollIntoView({ block: "nearest" });
 }
 
 function advance(session) {
   session.index++;
   if (session.index === session.queue.length) {
-    if (session.pending.length) {
-      session.queue = session.pending;
+    const next = nextRoundQuestions(session);
+    if (next.length) {
+      session.queue = next;
       session.pending = [];
       session.index = 0;
       session.round++;
@@ -760,6 +817,9 @@ document.addEventListener("keydown", event => {
 window.addEventListener("hashchange", () => {
   rememberSession(currentView());
   render({ focus: activeSession(currentView()) ? "#prompt" : "main", scroll: true });
+});
+compactQuiz.addEventListener("change", () => {
+  if (isQuizSession(activeSession(currentView()))) render();
 });
 window.addEventListener("storage", event => {
   if (event.key === storageKey) {
