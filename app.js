@@ -19,6 +19,8 @@ const icon = name => `<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" st
 const escapeHtml = value => String(value).replace(/[&<>"']/g, letter => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"})[letter]);
 const questionsById = new Map(QUESTIONS.map(question => [question.id, question]));
 const graded = QUESTIONS.filter(question => !question.referenceOnly);
+const orderedQuestions = [...graded].sort((a, b) => a.id - b.id);
+const SEQUENCE_SIZE = 100;
 const formatter = new Intl.NumberFormat("vi-VN");
 const format = number => formatter.format(number);
 const DAY = 86_400_000;
@@ -28,6 +30,7 @@ const storageKey = "vnr202-on-den-khi-thuoc-v1";
 const views = {
   home: { label: "Tổng quan", short: "Tổng quan", icon: "home" },
   practice: { label: "Luyện trắc nghiệm", short: "Luyện câu", icon: "quiz" },
+  sequence: { label: "Luyện theo thứ tự", section: "practice" },
   revision: { label: "Ôn câu sai", short: "Ôn lại", icon: "repeat" },
   flash: { label: "Thẻ ghi nhớ", short: "Thẻ nhớ", icon: "flash" },
   bank: { label: "Ngân hàng câu hỏi", short: "Câu hỏi", icon: "bank" }
@@ -54,11 +57,12 @@ function readState() {
     const saved = JSON.parse(localStorage.getItem(storageKey) || "{}");
     return {
       stats: saved.stats || {}, sessions: saved.sessions || {}, flash: saved.flash || {},
-      settings: Object.assign({ size: 15 }, saved.settings), lastMode: saved.lastMode
+      settings: Object.assign({ size: 15 }, saved.settings), lastMode: saved.lastMode,
+      sequenceLastId: saved.sequenceLastId ?? 0
     };
   } catch {
     storageAvailable = false;
-    return { stats: {}, sessions: {}, flash: {}, settings: { size: 15 } };
+    return { stats: {}, sessions: {}, flash: {}, settings: { size: 15 }, sequenceLastId: 0 };
   }
 }
 
@@ -108,8 +112,9 @@ function counts() {
 
 function renderNavigation(view, totals) {
   const count = totals.wrong + totals.due;
-  nav.innerHTML = '<p class="nav-heading">HỌC TẬP</p>' + Object.entries(views).map(([key, item]) => `
-    <a href="#${key}" class="nav-item" aria-label="${item.label}" title="${item.label}" ${key === view ? 'aria-current="page"' : ""}>
+  const activeSection = views[view].section ?? view;
+  nav.innerHTML = '<p class="nav-heading">HỌC TẬP</p>' + Object.entries(views).filter(([, item]) => !item.section).map(([key, item]) => `
+    <a href="#${key}" class="nav-item" aria-label="${item.label}" title="${item.label}" ${key === activeSection ? 'aria-current="page"' : ""}>
       ${icon(item.icon)}<span class="nav-full">${item.label}</span><span class="nav-short">${item.short}</span>
       ${key === "revision" && count ? `<small aria-hidden="true">${count}</small>` : ""}
     </a>`).join("");
@@ -129,7 +134,7 @@ function render({ focus = null, scroll = false } = {}) {
     updateBank();
   } else if (session) {
     main.innerHTML = session.done ? summaryPage(session, totals) : sessionPage(session);
-  } else if (view === "practice") main.innerHTML = practicePage(totals);
+  } else if (view === "practice" || view === "sequence") main.innerHTML = practicePage(totals);
   else if (view === "revision") main.innerHTML = revisionPage(totals);
   else main.innerHTML = flashPage(totals);
   if (scroll) window.scrollTo(0, 0);
@@ -151,9 +156,9 @@ function rememberSession(view) {
 
 function homePage(totals) {
   const percent = Math.floor(totals.mastered / graded.length * 100);
-  const recent = [state.lastMode, "practice", "revision", "flash"].find(mode => activeSession(mode));
+  const recent = [state.lastMode, "sequence", "practice", "revision", "flash"].find(mode => activeSession(mode));
   const tap = recent ? `<a class="btn hero" href="#${recent}">${icon("play")} Học tiếp</a>`
-    : `<button class="btn hero" data-action="start-practice">${icon("play")} ${totals.attempts ? "Luyện lượt mới" : "Bắt đầu học"}</button>`;
+    : `<a class="btn hero" href="#sequence">${icon("play")} Luyện theo thứ tự</a>`;
   const due = totals.due ? `${format(totals.due)} câu đến hạn ôn lại hôm nay.`
     : Number.isFinite(totals.nextDue) ? `Lần ôn tiếp theo · ${dateFormat.format(totals.nextDue)}`
     : "Trả lời đúng 3 lần liên tiếp để một câu được tính là đã thuộc.";
@@ -176,7 +181,7 @@ function homePage(totals) {
     <section class="home-section" aria-labelledby="modes-title">
       <div class="section-head"><h2 id="modes-title">Chọn cách học</h2></div>
       <div class="cards">
-        ${modeCard("blue", "quiz", "Luyện trắc nghiệm", "Trả lời theo từng lượt ngắn và xem đáp án ngay sau mỗi câu.", "practice", activeSession("practice") ? "Luyện tiếp" : "Chọn lượt luyện")}
+        ${modeCard("blue", "quiz", "Luyện trắc nghiệm", "Luyện 100 câu theo thứ tự PDF hoặc chọn lượt ngẫu nhiên ngắn.", "practice", "Chọn chế độ luyện")}
         ${modeCard("green", "repeat", "Ôn câu sai", revisionCopy, "revision", activeSession("revision") ? "Ôn tiếp" : "Mở phần ôn tập")}
         ${modeCard("warm", "flash", "Thẻ ghi nhớ", "Tự nhẩm đáp án. Những thẻ bạn chưa nhớ sẽ xuất hiện lại.", "flash", activeSession("flash") ? "Xem thẻ tiếp" : "Mở bộ thẻ")}
       </div>
@@ -210,14 +215,33 @@ function pageHeading(title, copy) {
 function practicePage(totals) {
   return `<div class="subview compact">
     ${pageHeading("Luyện trắc nghiệm", "Mỗi câu có phản hồi ngay sau khi nộp. Câu sai được đưa vào lượt ôn riêng.")}
+    ${sequencePanel()}
     <section class="panel start-panel">
-      <h2 class="inline-icon">${icon("quiz")} Lượt luyện mới</h2>
+      <h2 class="inline-icon">${icon("quiz")} Luyện ngẫu nhiên</h2>
       <p>${totals.new ? `${format(totals.new)} câu bạn chưa luyện.` : "Bạn đã luyện qua toàn bộ câu có thể chấm."} Lượt luyện xen kẽ câu mới và câu đang học.</p>
       ${segments("practiceSize", "Số câu mỗi lượt", [["10", "10 câu"], ["15", "15 câu"], ["25", "25 câu"], ["40", "40 câu"]], String(state.settings.size))}
       <div class="controls"><button class="btn primary" data-action="start-practice">${icon("play")} Bắt đầu luyện</button></div>
     </section>
     <p class="panel-foot">Mỗi câu cần 3 lần trả lời đúng liên tiếp để tính là đã thuộc. Khi trả lời sai, chuỗi đúng của câu đó bắt đầu lại từ đầu.</p>
   </div>`;
+}
+
+function sequencePanel() {
+  const session = activeSession("sequence");
+  const next = sequenceBatch();
+  const detail = session
+    ? `Đang ở câu #${session.queue[session.index]} · Câu ${session.index + 1}/${session.queue.length} trong lượt này.`
+    : next.length
+      ? `Lượt tiếp theo gồm ${next.length} câu từ #${next[0].id} đến #${next.at(-1).id}.`
+      : `Bạn đã luyện theo thứ tự hết ${orderedQuestions.length} câu có thể chấm.`;
+  return `<section class="panel start-panel">
+    <h2 class="inline-icon">${icon("book")} Luyện theo thứ tự</h2>
+    <p>Tối đa 100 câu mỗi lượt, theo thứ tự trong PDF. Lượt sau nối tiếp lượt trước.</p>
+    <p>${detail}</p>
+    <div class="controls"><button class="btn primary" data-action="${next.length || session ? "start-sequence" : "restart-sequence"}">${icon("play")}
+      ${session ? "Tiếp tục lượt đang làm" : next.length ? `Luyện ${next.length} câu theo thứ tự` : "Luyện lại từ câu #1"}
+    </button></div>
+  </section>`;
 }
 
 function revisionPage(totals) {
@@ -285,6 +309,22 @@ function startPractice() {
   startSession("practice", "practice", mixPractice(state.settings.size));
 }
 
+function sequenceBatch(afterId = state.sequenceLastId) {
+  const first = orderedQuestions.findIndex(question => question.id > afterId);
+  return first === -1 ? [] : orderedQuestions.slice(first, first + SEQUENCE_SIZE);
+}
+
+function startSequence(restart = false) {
+  if (activeSession("sequence")) {
+    navigate("sequence", "#prompt");
+    return;
+  }
+  const batch = sequenceBatch(restart ? 0 : state.sequenceLastId);
+  if (!batch.length) return;
+  if (restart) state.sequenceLastId = 0;
+  startSession("sequence", "sequence", batch);
+}
+
 function startRevision(kind) {
   const time = Date.now();
   const selected = kind === "wrong"
@@ -329,7 +369,7 @@ function startSession(mode, kind, questions) {
 
 function prepare(session) {
   const question = questionsById.get(session.queue[session.index]);
-  session.order = orderFor(question);
+  session.order = session.mode === "sequence" ? Object.keys(question.choices) : orderFor(question);
   session.selected = [];
   session.result = null;
   session.revealed = false;
@@ -343,7 +383,7 @@ function statusForScreen(question) {
 }
 
 function sessionTitle(session) {
-  return ({ practice: "Luyện trắc nghiệm", single: "Luyện một câu", wrong: "Ôn câu sai",
+  return ({ practice: "Luyện trắc nghiệm", sequence: "Luyện theo thứ tự", single: "Luyện một câu", wrong: "Ôn câu sai",
     due: "Ôn theo lịch", flash: "Thẻ ghi nhớ", flashWrong: "Thẻ ghi nhớ · Câu sai" })[session.kind];
 }
 
@@ -353,7 +393,8 @@ function sessionPage(session) {
   return `<div class="subview">
     <div class="context">
       ${badge("feature", sessionTitle(session))}
-      <span>${session.mode !== "practice" ? `Vòng ${session.round} · ` : ""}${session.mode === "flash" ? "Thẻ" : "Câu"} ${session.index + 1} / ${session.queue.length}</span>
+      <span>${session.mode === "revision" || session.mode === "flash" ? `Vòng ${session.round} · ` : ""}${session.mode === "flash" ? "Thẻ" : "Câu"} ${session.index + 1} / ${session.queue.length}</span>
+      ${session.mode === "practice" ? '<a class="btn outline" href="#sequence">Luyện theo thứ tự</a>' : ""}
       <a class="btn plain" href="#home">Tạm dừng</a>
     </div>
     <div class="meter study-meter" role="progressbar" aria-label="Tiến độ vòng này" aria-valuemin="0" aria-valuemax="${session.queue.length}" aria-valuenow="${completeInRound}"><span style="width:${completeInRound / session.queue.length * 100}%"></span></div>
@@ -440,14 +481,16 @@ function flashCard(question, session) {
 function summaryPage(session, totals) {
   const isFlash = session.mode === "flash";
   const isRevision = session.mode === "revision";
-  let description = isFlash ? "Bạn đã tự nhớ được các thẻ trong lượt này."
+  const isSequence = session.mode === "sequence";
+  const next = isSequence ? sequenceBatch() : [];
+  const description = isFlash ? "Bạn đã tự nhớ được các thẻ trong lượt này."
     : isRevision ? "Bạn đã hoàn thành vòng ôn cho các câu trong lượt này."
     : `Bạn đã luyện xong ${format(session.startSize)} câu.`;
   const metrics = isFlash
     ? [[session.startSize, "Thẻ đã nhớ"], [session.total - session.correct, "Lần cần xem lại"], [session.round, "Vòng lật thẻ"]]
     : [[session.correct, "Lượt trả lời đúng"], [session.total - session.correct, "Lượt chưa đúng"], [session.newMastered, "Câu mới thuộc"]];
   return `<div class="subview compact">
-    ${pageHeading("Hoàn thành lượt học", description)}
+    ${pageHeading("Hoàn thành lượt học", isSequence && !next.length ? `Bạn đã luyện theo thứ tự hết ${orderedQuestions.length} câu có thể chấm.` : description)}
     <section class="panel">
       <h2 class="inline-icon">${icon("check")} Kết quả ${sessionTitle(session).toLocaleLowerCase("vi")}</h2>
       <div class="summary-stats">
@@ -455,12 +498,17 @@ function summaryPage(session, totals) {
       </div>
       ${!isFlash && totals.wrong ? `<p class="lead">Còn ${format(totals.wrong)} câu cần sửa sai.</p>` : ""}
       <div class="controls">
-        ${session.mode === "practice" && totals.wrong
+        ${isSequence ? `
+          <button class="btn primary" data-action="${next.length ? "start-sequence" : "restart-sequence"}">${next.length ? `Luyện ${next.length} câu tiếp theo · Từ #${next[0].id}` : "Luyện lại từ câu #1"}</button>
+          ${totals.wrong ? '<button class="btn outline" data-action="start-wrong">Ôn câu sai</button>' : ""}
+          <a class="btn plain" href="#practice">Luyện ngẫu nhiên</a>`
+        : session.mode === "practice" && totals.wrong
           ? (activeSession("revision") ? '<a class="btn primary" href="#revision">Tiếp tục ôn câu sai</a>' : '<button class="btn primary" data-action="start-wrong">Ôn câu sai</button>')
           : session.mode === "practice"
             ? '<button class="btn primary" data-action="start-practice">Luyện lượt tiếp theo</button>'
             : '<button class="btn primary" data-action="reset-view">Chọn lượt mới</button>'}
         ${session.mode === "practice" && totals.wrong ? '<button class="btn outline" data-action="reset-view">Chọn lượt luyện mới</button>' : ""}
+        ${session.mode === "practice" ? '<a class="btn outline" href="#sequence">Luyện theo thứ tự</a>' : ""}
         <a class="btn plain" href="#home">Về tổng quan</a>
       </div>
     </section>
@@ -531,7 +579,10 @@ function advance(session) {
       session.pending = [];
       session.index = 0;
       session.round++;
-    } else session.done = true;
+    } else {
+      session.done = true;
+      if (session.mode === "sequence") state.sequenceLastId = session.queue.at(-1);
+    }
   }
   if (!session.done) prepare(session);
   save();
@@ -633,6 +684,8 @@ main.addEventListener("click", event => {
       if (activeSession("practice")) navigate("practice", "#prompt");
       else startPractice();
       break;
+    case "start-sequence": startSequence(); break;
+    case "restart-sequence": startSequence(true); break;
     case "start-wrong":
       if (activeSession("revision")) navigate("revision", "#prompt");
       else startRevision("wrong");
